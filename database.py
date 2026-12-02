@@ -66,6 +66,7 @@ leads = Table(
     Column("activity_count", Integer, nullable=False, default=0),
     Column("is_new_contact", Boolean, nullable=False, default=False),
     Column("is_internal_test", Boolean, nullable=False, default=False),
+    Column("is_synthetic_diagnostic", Boolean, nullable=False, default=False),
     Column("input_fingerprint", String(64)),
     Column("created_at", String(40), nullable=False),
     Column("updated_at", String(40), nullable=False),
@@ -123,6 +124,7 @@ briefing_jobs = Table(
 
 Index("ix_leads_latest_activity", leads.c.latest_activity_at)
 Index("ix_leads_test_status", leads.c.is_internal_test)
+Index("ix_leads_synthetic_status", leads.c.is_synthetic_diagnostic)
 Index("ix_briefing_jobs_claim", briefing_jobs.c.status, briefing_jobs.c.scheduled_at)
 Index("ix_briefing_jobs_lead", briefing_jobs.c.lead_id)
 

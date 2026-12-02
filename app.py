@@ -10,7 +10,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from html import escape
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
@@ -30,7 +30,9 @@ from database import (
 )
 from job_service import schedule_job, worker_loop
 from lead_service import (
+    clean_phone,
     event_identity,
+    human_readable_source,
     rebuild_all_leads,
     rows_for_identity,
     upsert_lead,
@@ -87,7 +89,11 @@ async def lifespan(app):
     if enabled("LEAD_BRIEFING_BACKFILL_ON_STARTUP"):
         with engine.begin() as conn:
             for lead, changed in rebuild_all_leads(conn):
-                if changed and not lead["is_internal_test"]:
+                if (
+                    changed
+                    and not lead["is_internal_test"]
+                    and not lead["is_synthetic_diagnostic"]
+                ):
                     schedule_job(conn, lead["id"], lead["input_fingerprint"])
     stop_event = asyncio.Event()
     task = None
@@ -302,6 +308,7 @@ async def receive(request: Request):
                     normalized
                     and changed
                     and not normalized["is_internal_test"]
+                    and not normalized["is_synthetic_diagnostic"]
                     and enabled("LEAD_BRIEFING_ENABLED")
                     and enabled("LEAD_BRIEFING_AUTO_GENERATE", "true")
                 ):
@@ -359,7 +366,8 @@ def serialize_lead(row):
         or "Unknown Name"
     )
     data["email"] = data.get("email") or "Not provided"
-    data["phone"] = data.get("phone") or "Not provided"
+    data["phone"] = clean_phone(data.get("phone")) or "Not provided"
+    data["display_source"] = human_readable_source(data)
     if data.get("possible_intents"):
         data["possible_intents"] = json.loads(data["possible_intents"])
     return data
@@ -402,6 +410,7 @@ def get_leads(
     offset: int = Query(0, ge=0),
 ):
     stmt, filters = joined_lead_query(), []
+    filters.append(leads.c.is_synthetic_diagnostic.is_(False))
     if not include_tests:
         filters.append(leads.c.is_internal_test.is_(False))
     if q:
@@ -509,8 +518,8 @@ def queue_manual(lead_id, retry_failed=False):
         )
         if not lead:
             raise HTTPException(404, "Lead not found")
-        if lead["is_internal_test"]:
-            raise HTTPException(409, "Internal test leads are excluded")
+        if lead["is_internal_test"] or lead["is_synthetic_diagnostic"]:
+            raise HTTPException(409, "Test and synthetic leads are excluded")
         existing = (
             conn.execute(
                 select(briefing_jobs).where(
@@ -566,13 +575,21 @@ def retry(lead_id: str):
 @app.get("/api/briefings/stats", dependencies=[Depends(auth)])
 def stats():
     with engine.connect() as conn:
-        genuine = leads.c.is_internal_test.is_(False)
+        genuine = and_(
+            leads.c.is_internal_test.is_(False),
+            leads.c.is_synthetic_diagnostic.is_(False),
+        )
+        internal_filter = and_(
+            leads.c.is_internal_test.is_(True),
+            leads.c.is_synthetic_diagnostic.is_(False),
+        )
+        synthetic_filter = leads.c.is_synthetic_diagnostic.is_(True)
         total = conn.scalar(select(func.count()).select_from(leads).where(genuine)) or 0
         internal = (
             conn.scalar(
                 select(func.count())
                 .select_from(leads)
-                .where(leads.c.is_internal_test.is_(True))
+                .where(internal_filter)
             )
             or 0
         )
@@ -580,6 +597,22 @@ def stats():
             conn.scalar(
                 select(func.coalesce(func.sum(leads.c.activity_count), 0)).where(
                     genuine
+                )
+            )
+            or 0
+        )
+        internal_events = (
+            conn.scalar(
+                select(func.coalesce(func.sum(leads.c.activity_count), 0)).where(
+                    internal_filter
+                )
+            )
+            or 0
+        )
+        synthetic_events = (
+            conn.scalar(
+                select(func.coalesce(func.sum(leads.c.activity_count), 0)).where(
+                    synthetic_filter
                 )
             )
             or 0
@@ -610,13 +643,9 @@ def stats():
             )
             or 0
         )
-        phones = (
-            conn.scalar(
-                select(func.count())
-                .select_from(leads)
-                .where(and_(genuine, leads.c.phone.is_not(None)))
-            )
-            or 0
+        phones = sum(
+            bool(clean_phone(value))
+            for value in conn.scalars(select(leads.c.phone).where(genuine))
         )
         new_count = (
             conn.scalar(
@@ -636,7 +665,10 @@ def stats():
         )
     return {
         "total_unique_genuine_leads": total,
+        "total_lp_contacts_including_internal": total + internal,
         "total_genuine_events": event_count,
+        "internal_test_events": internal_events,
+        "synthetic_diagnostic_events": synthetic_events,
         "new_leads": new_count,
         "existing_contacts": max(0, total - new_count),
         "generated_briefings": generated,
@@ -646,6 +678,36 @@ def stats():
         "expected_lead_type_distribution": distribution,
         "internal_test_count": internal,
     }
+
+
+def format_lead_briefing(lead):
+    lead_type = (lead.get("expected_lead_type") or "Pending").title()
+    if lead.get("lead_type_detail"):
+        lead_type = f"{lead_type} — {lead['lead_type_detail']}"
+    return "\n".join(
+        [
+            "New SpaceMatch Lead",
+            "",
+            f"Name: {lead['name']}",
+            f"Email: {lead['email']}",
+            f"Phone: {lead['phone']}",
+            f"Source: {lead['display_source']}",
+            f"Expected Lead Type: {lead_type}",
+            f"Briefing: {lead.get('briefing') or 'Not generated'}",
+        ]
+    )
+
+
+def pagination_html(offset, has_more, limit, filters):
+    links = []
+    if offset > 0:
+        links.append(("Previous", max(0, offset - limit)))
+    if has_more:
+        links.append(("Next", offset + limit))
+    return " · ".join(
+        f'<a href="?{escape(urlencode({**filters, "offset": target}))}">{label}</a>'
+        for label, target in links
+    )
 
 
 def shell(title, body):
@@ -669,7 +731,7 @@ def dashboard(
     include_tests: bool = False,
     offset: int = 0,
 ):
-    rows = get_leads(
+    page_rows = get_leads(
         q=q,
         expected_type=expected_type,
         status=status,
@@ -678,9 +740,11 @@ def dashboard(
         date_from=date_from,
         date_to=date_to,
         include_tests=include_tests,
-        limit=50,
+        limit=51,
         offset=max(0, offset),
     )
+    has_more = len(page_rows) > 50
+    rows = page_rows[:50]
     summary = stats()
     cards = "".join(
         f'<div class="card"><div class="muted">{escape(k.replace("_", " ").title())}</div><strong>{escape(str(v))}</strong></div>'
@@ -693,8 +757,13 @@ def dashboard(
             row.get("expected_lead_type") or "Pending",
             row.get("job_status") or row.get("generation_status") or "Not generated",
         )
+        lead_type_display = lead_type.title()
+        if row.get("lead_type_detail"):
+            lead_type_display = f"{lead_type_display} — {row['lead_type_detail']}"
+        copy_id = f"copy-{row['id']}"
+        copy_text = format_lead_briefing(row)
         parts.append(
-            f"""<tr><td><a href="/leads/{escape(row["id"])}"><strong>{escape(row["name"])}</strong></a><br>{escape(row["email"])}<br>{escape(row["phone"])}</td><td>{escape(row.get("original_lead_source") or row.get("source_website") or "Unknown")}</td><td><span class="type">AI-suggested: {escape(lead_type.title())}</span></td><td class="brief">{escape(row.get("briefing") or "Briefing not generated.")}</td><td>{row["activity_count"]}</td><td>{escape(row.get("latest_activity_at") or "")}</td><td>{escape(display_status)}</td></tr>"""
+            f"""<tr><td><a href="/leads/{escape(row["id"])}"><strong>{escape(row["name"])}</strong></a><br>{escape(row["email"])}<br>{escape(row["phone"])}</td><td>{escape(row["display_source"])}</td><td><span class="type">AI-suggested: {escape(lead_type_display)}</span></td><td class="brief">{escape(row.get("briefing") or "Briefing not generated.")}<br><button type="button" onclick="copyLead('{escape(copy_id)}')">Copy Lead Briefing</button><textarea id="{escape(copy_id)}" hidden>{escape(copy_text)}</textarea></td><td>{row["activity_count"]}</td><td>{escape(row.get("latest_activity_at") or "")}</td><td>{escape(display_status)}</td></tr>"""
         )
     checked = " checked" if include_tests else ""
     type_options = "".join(
@@ -705,9 +774,24 @@ def dashboard(
         f'<option value="{x}"{" selected" if status == x else ""}>{x.title()}</option>'
         for x in ("PENDING", "PROCESSING", "COMPLETED", "FAILED", "SKIPPED")
     )
+    page_filters = {
+        key: value
+        for key, value in {
+            "q": q,
+            "expected_type": expected_type,
+            "status": status,
+            "source": source,
+            "is_new": str(is_new).lower() if is_new is not None else None,
+            "date_from": date_from,
+            "date_to": date_to,
+            "include_tests": "true" if include_tests else None,
+        }.items()
+        if value not in (None, "")
+    }
+    pagination = pagination_html(max(0, offset), has_more, 50, page_filters)
     return shell(
         "SpaceMatch Leads",
-        f"""<h2>Leads</h2><div class="cards">{cards}</div><form class="filters"><input name="q" value="{escape(q or '')}" placeholder="Search name, email, phone"><select name="expected_type"><option value="">All types</option>{type_options}</select><select name="status"><option value="">All statuses</option>{status_options}</select><input name="source" value="{escape(source or '')}" placeholder="Exact source"><select name="is_new"><option value="">New or existing</option><option value="true"{" selected" if is_new is True else ""}>New</option><option value="false"{" selected" if is_new is False else ""}>Existing</option></select><input type="date" name="date_from" value="{escape(date_from or '')}"><input type="date" name="date_to" value="{escape(date_to or '')}"><label><input type="checkbox" name="include_tests" value="true"{checked}> Show internal tests</label><button>Filter</button></form><div class="table"><table><thead><tr><th>Contact</th><th>Source</th><th>Expected Type</th><th>Briefing</th><th>Activities</th><th>Latest activity</th><th>Status</th></tr></thead><tbody>{''.join(parts) or '<tr><td colspan="7">No leads found.</td></tr>'}</tbody></table></div><p><a href="?offset={max(0,offset-50)}">Previous</a> · <a href="?offset={offset+50}">Next</a></p>""",
+        f"""<h2>Leads</h2><div class="cards">{cards}</div><form class="filters"><input name="q" value="{escape(q or '')}" placeholder="Search name, email, phone"><select name="expected_type"><option value="">All types</option>{type_options}</select><select name="status"><option value="">All statuses</option>{status_options}</select><input name="source" value="{escape(source or '')}" placeholder="Exact source"><select name="is_new"><option value="">New or existing</option><option value="true"{" selected" if is_new is True else ""}>New</option><option value="false"{" selected" if is_new is False else ""}>Existing</option></select><input type="date" name="date_from" value="{escape(date_from or '')}"><input type="date" name="date_to" value="{escape(date_to or '')}"><label><input type="checkbox" name="include_tests" value="true"{checked}> Show internal tests</label><button>Filter</button></form><div class="table"><table><thead><tr><th>Contact</th><th>Source</th><th>Expected Type</th><th>Briefing</th><th>Activities</th><th>Latest activity</th><th>Status</th></tr></thead><tbody>{''.join(parts) or '<tr><td colspan="7">No leads found.</td></tr>'}</tbody></table></div><p>{pagination}</p><script>function copyLead(id){{navigator.clipboard.writeText(document.getElementById(id).value)}}</script>""",
     )
 
 
@@ -735,6 +819,7 @@ def lead_detail(lead_id: str):
         f'<details><summary>{escape(x.get("activity_at") or x["received_at"])} — {escape((x["payload"].get("data") or {}).get("activityType") or "Activity")}</summary><pre>{escape(json.dumps(x["payload"], indent=2, ensure_ascii=False))}</pre></details>'
         for x in activities
     )
-    detail = f"""New SpaceMatch Lead\n\nName: {lead["name"]}\nEmail: {lead["email"]}\nPhone: {lead["phone"]}\n\nSource: {lead.get("source_summary") or lead.get("original_lead_source") or "Unknown"}\nExpected Lead Type: {(lead.get("expected_lead_type") or "Pending").title()}{" — " + lead["lead_type_detail"] if lead.get("lead_type_detail") else ""}\n\nBriefing: {lead.get("briefing") or "Not generated"}"""
-    body = f"""<p><a href="/">← Leads</a></p><h2>{escape(lead["name"])}</h2><p>{escape(lead["email"])} · {escape(lead["phone"])}</p><p><span class="type">AI-suggested: {escape((lead.get("expected_lead_type") or "Pending").title())}</span> {escape(lead.get("lead_type_detail") or "")}</p><div class="card brief"><strong>Briefing</strong><p id="briefing">{escape(lead.get("briefing") or "Not generated")}</p><small class="muted">Confidence: {escape(lead.get("confidence") or "Unavailable")} · Generated: {escape(lead.get("generated_at") or "Never")}</small></div><p><button onclick="navigator.clipboard.writeText(document.getElementById('briefing').innerText)">Copy Briefing</button> <button onclick="navigator.clipboard.writeText(document.getElementById('copy').value)">Copy Lead Details</button> <button onclick="action('regenerate')">Regenerate Briefing</button> <button onclick="action('retry')">Retry Failed Briefing</button> <button onclick="location.reload()">Refresh</button></p><textarea id="copy" hidden>{escape(detail)}</textarea><h3>Chronological activity history</h3>{activity_html or '<p>No activities.</p>'}<script>async function action(name){{const r=await fetch('/api/leads/{escape(lead_id)}/briefing/'+name,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:'{{}}'}});alert(r.ok?'Briefing queued':await r.text())}}</script>"""
+    detail = format_lead_briefing(lead)
+    technical_source = lead.get("original_lead_source") or "Not provided"
+    body = f"""<p><a href="/">← Leads</a></p><h2>{escape(lead["name"])}</h2><p>{escape(lead["email"])} · {escape(lead["phone"])}</p><p><strong>Source:</strong> {escape(lead["display_source"])}<br><span class="muted">Original LP source: {escape(technical_source)}</span></p><p><span class="type">AI-suggested: {escape((lead.get("expected_lead_type") or "Pending").title())}</span> {escape(lead.get("lead_type_detail") or "")}</p><div class="card brief"><strong>Briefing</strong><p id="briefing">{escape(lead.get("briefing") or "Not generated")}</p><small class="muted">Confidence: {escape(lead.get("confidence") or "Unavailable")} · Generated: {escape(lead.get("generated_at") or "Never")}</small></div><p><button onclick="navigator.clipboard.writeText(document.getElementById('briefing').innerText)">Copy Briefing</button> <button onclick="navigator.clipboard.writeText(document.getElementById('copy').value)">Copy Lead Details</button> <button onclick="action('regenerate')">Regenerate Briefing</button> <button onclick="action('retry')">Retry Failed Briefing</button> <button onclick="location.reload()">Refresh</button></p><textarea id="copy" hidden>{escape(detail)}</textarea><h3>Chronological activity history</h3>{activity_html or '<p>No activities.</p>'}<script>async function action(name){{const r=await fetch('/api/leads/{escape(lead_id)}/briefing/'+name,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:'{{}}'}});alert(r.ok?'Briefing queued':await r.text())}}</script>"""
     return shell(lead["name"], body)

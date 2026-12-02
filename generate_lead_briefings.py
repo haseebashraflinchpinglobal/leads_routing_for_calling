@@ -15,6 +15,7 @@ from database import (
     utcnow,
 )
 from job_service import process_one, schedule_job
+from briefing_service import PROMPT_VERSION
 from lead_service import aggregate_payloads, event_identity, rebuild_all_leads
 
 
@@ -26,7 +27,7 @@ def candidates_dry_run(lead_id=None, limit=None):
             for x in conn.execute(select(leads)).mappings()
         }
         current = {
-            x["lead_id"]: x["input_fingerprint"]
+            x["lead_id"]: (x["input_fingerprint"], x["prompt_version"])
             for x in conn.execute(select(briefings)).mappings()
         }
     groups = {}
@@ -41,10 +42,15 @@ def candidates_dry_run(lead_id=None, limit=None):
     for identity, group in groups.items():
         aggregate = aggregate_payloads(group)
         normalized = existing.get(identity)
-        if aggregate and not aggregate["is_internal_test"]:
+        if (
+            aggregate
+            and not aggregate["is_internal_test"]
+            and not aggregate["is_synthetic_diagnostic"]
+        ):
             if (
                 not normalized
-                or current.get(normalized["id"]) != aggregate["input_fingerprint"]
+                or current.get(normalized["id"])
+                != (aggregate["input_fingerprint"], PROMPT_VERSION)
             ):
                 needed.append(identity)
     return needed[:limit] if limit else needed
@@ -55,17 +61,35 @@ def queue_backfill(lead_id=None, limit=None):
     with engine.begin() as conn:
         results = rebuild_all_leads(conn)
         for lead, _changed in results:
-            if lead["is_internal_test"] or (lead_id and lead["lp_lead_id"] != lead_id):
+            if (
+                lead["is_internal_test"]
+                or lead["is_synthetic_diagnostic"]
+                or (lead_id and lead["lp_lead_id"] != lead_id)
+            ):
                 continue
-            current = conn.execute(
-                select(briefings.c.input_fingerprint).where(
-                    briefings.c.lead_id == lead["id"]
+            current = (
+                conn.execute(
+                    select(
+                        briefings.c.input_fingerprint,
+                        briefings.c.prompt_version,
+                    ).where(
+                        briefings.c.lead_id == lead["id"]
+                    )
                 )
-            ).scalar_one_or_none()
-            if current == lead["input_fingerprint"]:
+                .mappings()
+                .first()
+            )
+            if current and (
+                current["input_fingerprint"] == lead["input_fingerprint"]
+                and current["prompt_version"] == PROMPT_VERSION
+            ):
                 continue
             _job_id, created = schedule_job(
-                conn, lead["id"], lead["input_fingerprint"], delay_seconds=0
+                conn,
+                lead["id"],
+                lead["input_fingerprint"],
+                delay_seconds=0,
+                reset_existing=True,
             )
             queued += int(created)
             if limit and queued >= limit:
@@ -76,7 +100,9 @@ def queue_backfill(lead_id=None, limit=None):
 def reset_failed(limit=None, lead_id=None):
     with engine.begin() as conn:
         stmt = select(briefing_jobs.c.id).join(leads).where(
-            briefing_jobs.c.status == "FAILED"
+            briefing_jobs.c.status == "FAILED",
+            leads.c.is_internal_test.is_(False),
+            leads.c.is_synthetic_diagnostic.is_(False),
         )
         if lead_id:
             stmt = stmt.where(leads.c.lp_lead_id == lead_id)
@@ -109,6 +135,7 @@ def main():
     )
     mode.add_argument(
         "--backfill",
+        "--regenerate-outdated",
         action="store_true",
         help="Idempotently aggregate, queue, and process current briefings.",
     )

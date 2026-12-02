@@ -45,6 +45,17 @@ BRIEFING_FIELDS = {
     "assignedAgent",
     "meta",
 }
+SOURCE_LABELS = {
+    "GOOGLE_SIGN_ON": "Google sign-on",
+    "HOME_VALUE": "Home valuation",
+    "HOME_SEARCH": "Property search",
+    "CONTACT_INQUIRY": "Contact inquiry",
+    "PROPERTY_ACCESS": "Property inquiry",
+    "FORCED_LEAD_CAPTURE": "Property registration",
+    "NEWSLETTER_SIGNUP": "Newsletter signup",
+    "SIGNUP": "Website registration",
+    "LOGIN": "Website login",
+}
 
 
 def parse_timestamp(value, fallback=""):
@@ -62,10 +73,29 @@ def parse_timestamp(value, fallback=""):
 
 
 def clean_value(value):
-    if value is None:
+    if value is None or isinstance(value, (bool, dict, list, tuple, set)):
         return None
     value = str(value).strip()
     return value or None
+
+
+def clean_phone(value):
+    """Return an LP phone as text, rejecting Boolean and false-like placeholders."""
+    if isinstance(value, bool):
+        return None
+    value = clean_value(value)
+    if not value or value.casefold() in {
+        "false",
+        "true",
+        "null",
+        "none",
+        "nan",
+        "undefined",
+    }:
+        return None
+    if len(re.sub(r"\D", "", value)) < 7:
+        return None
+    return value
 
 
 def normalize_url(value):
@@ -85,33 +115,38 @@ def normalize_url(value):
 
 
 def marker_values():
+    def configured(name):
+        raw = os.getenv(name, "")
+        return {
+            value.strip().strip('"\'').casefold()
+            for value in re.split(r"[,;\n]", raw)
+            if value.strip().strip('"\'')
+        }
+
     return {
-        "lead_ids": {
-            x.strip()
-            for x in os.getenv("INTERNAL_TEST_LEAD_IDS", "").split(",")
-            if x.strip()
-        },
-        "emails": {
-            x.strip().lower()
-            for x in os.getenv("INTERNAL_TEST_EMAILS", "").split(",")
-            if x.strip()
-        },
+        "lead_ids": configured("INTERNAL_TEST_LEAD_IDS"),
+        "emails": configured("INTERNAL_TEST_EMAILS"),
     }
+
+
+def is_synthetic_diagnostic(payload, data):
+    return bool(
+        payload.get("syntheticDiagnostic")
+        or data.get("syntheticDiagnostic")
+        or payload.get("companyId") == "synthetic-diagnostic-not-luxury-presence"
+    )
 
 
 def is_internal_test(payload, data):
     markers = marker_values()
-    lead_id = clean_value(data.get("leadId"))
-    email = (clean_value(data.get("leadEmail")) or "").lower()
+    lead_id = (clean_value(data.get("leadId")) or "").casefold()
+    email = (clean_value(data.get("leadEmail")) or "").casefold()
     tags = data.get("leadTags") or []
     tag_text = " ".join(
         str(x.get("name") if isinstance(x, dict) else x) for x in tags
     ).lower()
     explicit = bool(
-        payload.get("syntheticDiagnostic")
-        or data.get("syntheticDiagnostic")
-        or data.get("isInternalTest")
-        or payload.get("companyId") == "synthetic-diagnostic-not-luxury-presence"
+        data.get("isInternalTest")
         or re.search(r"\b(?:synthetic|internal)[-_ ](?:test|diagnostic)\b", tag_text)
     )
     return explicit or lead_id in markers["lead_ids"] or email in markers["emails"]
@@ -144,6 +179,122 @@ def meaningful_data(data):
     return result
 
 
+def briefing_activity(data, activity_at, received_at):
+    """Build a model-friendly activity without contact or delivery identifiers."""
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    form_answers = []
+    for field in data.get("formCustomFields") or []:
+        if not isinstance(field, dict):
+            continue
+        label = clean_value(field.get("label") or field.get("name") or field.get("key"))
+        value = field.get("value")
+        if label and value not in EMPTY and not isinstance(value, bool):
+            form_answers.append({"question": label, "answer": value})
+
+    explicit_interest = meta.get("interest")
+    if not explicit_interest:
+        for answer in form_answers:
+            if "interest" in answer["question"].casefold():
+                explicit_interest = answer["answer"]
+                break
+
+    qualification_keys = {
+        "timeline",
+        "financing",
+        "workingWithAgent",
+        "triggerSource",
+    }
+    relevant_terms = (
+        "budget",
+        "price",
+        "bed",
+        "bath",
+        "timeline",
+        "financ",
+        "agent",
+        "sell",
+        "buy",
+        "valuation",
+        "property",
+        "lease",
+        "rent",
+        "interest",
+    )
+    qualification = {
+        key: value
+        for key, value in sorted(meta.items())
+        if value not in EMPTY
+        and (
+            key in qualification_keys
+            or any(term in key.casefold() for term in relevant_terms)
+        )
+    }
+    property_details = {
+        key: data.get(key)
+        for key in (
+            "activityListingMlsId",
+            "activityListingAddress",
+            "activityListingCity",
+            "activityListingState",
+            "activityListingZip",
+        )
+        if data.get(key) not in EMPTY
+    }
+    for key in ("valuation", "property", "params"):
+        if meta.get(key) not in EMPTY:
+            property_details[key] = meta[key]
+
+    activity = {
+        "activity_at": activity_at,
+        "received_at": received_at,
+        **meaningful_data(data),
+    }
+    activity.update(
+        {
+            "customer_message": data.get("activityMessage") or None,
+            "explicit_interest": explicit_interest,
+            "form_answers": form_answers,
+            "property_details": property_details,
+            "qualification": qualification,
+            "marketing_attribution": {
+                key: value
+                for key, value in {
+                    "utm_source": data.get("activityUtmSource"),
+                    "utm_campaign": (
+                        unquote(str(data["activityUtmCampaign"]))
+                        if data.get("activityUtmCampaign")
+                        else None
+                    ),
+                    "utm_medium": meta.get("utm_medium"),
+                }.items()
+                if value not in EMPTY
+            },
+        }
+    )
+    return {key: value for key, value in activity.items() if value not in EMPTY}
+
+
+def human_readable_source(lead):
+    summary = clean_value(lead.get("source_summary"))
+    summary = SOURCE_LABELS.get(summary, summary)
+    technical = clean_value(lead.get("original_lead_source"))
+    source = summary or SOURCE_LABELS.get(technical, technical)
+    if not source:
+        source = "SpaceMatch website"
+
+    page = normalize_url(lead.get("source_page"))
+    if page:
+        parts = urlsplit(page)
+        page_label = f"{parts.hostname}{unquote(parts.path or '/')}"
+        if page_label.casefold() not in source.casefold():
+            source = f"{source} — {page_label}"
+
+    campaign = clean_value(lead.get("marketing_campaign"))
+    if campaign and campaign.casefold() not in source.casefold():
+        source = f"{source} / {campaign}"
+    return source
+
+
 def aggregate_payloads(rows):
     parsed = []
     for row in rows:
@@ -168,6 +319,7 @@ def aggregate_payloads(rows):
     campaign = None
     new_contact = False
     internal = False
+    synthetic = False
     activities = []
     for activity_at, received_at, payload, data in parsed:
         # Iterating in activity time means only valid chronologically newer values replace known data.
@@ -177,10 +329,12 @@ def aggregate_payloads(rows):
             ("email", "leadEmail"),
             ("phone", "leadPhoneNumber"),
         ):
-            if clean_value(data.get(key)):
-                contact[field] = clean_value(data[key])
-        if clean_value(data.get("newPhoneNumber")):
-            contact["phone"] = clean_value(data["newPhoneNumber"])
+            cleaned = clean_phone(data.get(key)) if field == "phone" else clean_value(data.get(key))
+            if cleaned:
+                contact[field] = cleaned
+        new_phone = clean_phone(data.get("newPhoneNumber"))
+        if new_phone:
+            contact["phone"] = new_phone
         source = clean_value(data.get("leadSource")) or source
         normalized = normalize_url(data.get("activitySourceUrl"))
         if normalized:
@@ -193,13 +347,8 @@ def aggregate_payloads(rows):
         )
         new_contact = new_contact or data.get("isNewLead") is True
         internal = internal or is_internal_test(payload, data)
-        activities.append(
-            {
-                "activity_at": activity_at,
-                "received_at": received_at,
-                **meaningful_data(data),
-            }
-        )
+        synthetic = synthetic or is_synthetic_diagnostic(payload, data)
+        activities.append(briefing_activity(data, activity_at, received_at))
 
     fingerprint_activities = []
     seen = set()
@@ -234,6 +383,7 @@ def aggregate_payloads(rows):
         "activity_count": len(parsed),
         "is_new_contact": new_contact,
         "is_internal_test": internal,
+        "is_synthetic_diagnostic": synthetic,
         "input_fingerprint": hashlib.sha256(fingerprint_input.encode()).hexdigest(),
         "activities": activities,
     }
@@ -293,6 +443,16 @@ def persist_aggregate(conn, aggregate):
 
 
 def rebuild_all_leads(conn):
+    aggregates = aggregate_all_events(conn)
+    results = []
+    for aggregate in aggregates:
+        normalized, changed = persist_aggregate(conn, aggregate)
+        if normalized:
+            results.append((normalized, changed))
+    return results
+
+
+def aggregate_all_events(conn):
     groups = {}
     for row in conn.execute(select(events)).mappings():
         try:
@@ -301,12 +461,7 @@ def rebuild_all_leads(conn):
             continue
         if all(identity):
             groups.setdefault(identity, []).append(row)
-    results = []
-    for _identity, rows in groups.items():
-        normalized, changed = persist_aggregate(conn, aggregate_payloads(rows))
-        if normalized:
-            results.append((normalized, changed))
-    return results
+    return [aggregate_payloads(rows) for rows in groups.values()]
 
 
 def briefing_input(lead):

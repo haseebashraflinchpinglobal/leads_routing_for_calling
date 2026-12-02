@@ -25,7 +25,9 @@ def log_event(level, event, **fields):
     )
 
 
-def schedule_job(conn, lead_id, fingerprint, delay_seconds=None):
+def schedule_job(
+    conn, lead_id, fingerprint, delay_seconds=None, reset_existing=False
+):
     delay = (
         int(os.getenv("LEAD_BRIEFING_DEBOUNCE_SECONDS", "30"))
         if delay_seconds is None
@@ -48,16 +50,36 @@ def schedule_job(conn, lead_id, fingerprint, delay_seconds=None):
         log_event("info", "job_created", lead_id=lead_id, debounce_seconds=delay)
         return values["id"], True
     except IntegrityError:
-        existing = conn.execute(
-            select(briefing_jobs.c.id).where(
-                and_(
-                    briefing_jobs.c.lead_id == lead_id,
-                    briefing_jobs.c.input_fingerprint == fingerprint,
+        existing = (
+            conn.execute(
+                select(briefing_jobs).where(
+                    and_(
+                        briefing_jobs.c.lead_id == lead_id,
+                        briefing_jobs.c.input_fingerprint == fingerprint,
+                    )
                 )
             )
-        ).scalar_one()
+            .mappings()
+            .one()
+        )
+        if reset_existing:
+            conn.execute(
+                briefing_jobs.update()
+                .where(briefing_jobs.c.id == existing["id"])
+                .values(
+                    status="PENDING",
+                    attempt_count=0,
+                    scheduled_at=(now + timedelta(seconds=delay)).isoformat(),
+                    claimed_at=None,
+                    lease_expires_at=None,
+                    last_error_category=None,
+                    updated_at=now.isoformat(),
+                )
+            )
+            log_event("info", "job_requeued", lead_id=lead_id)
+            return existing["id"], True
         log_event("info", "duplicate_job_prevented", lead_id=lead_id)
-        return existing, False
+        return existing["id"], False
 
 
 def claim_job(conn):
