@@ -22,6 +22,7 @@ diagnostic_id = uuid.uuid4().hex
 payload = {
     'eventName': 'leads',
     'companyId': 'synthetic-diagnostic-not-luxury-presence',
+    'syntheticDiagnostic': True,
     'data': {
         'activityType': 'CONTACT_INQUIRY',
         'activitySourceUrl': 'https://spacematchinc.com/__synthetic_webhook_diagnostic__',
